@@ -1,0 +1,27 @@
+{
+  "name": "relay",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": { "node": ">=24.12" },
+  "scripts": {
+    "build": "tsc && vite build client --outDir ../dist --emptyOutDir",
+    "start": "node server/main.ts",
+    "test": "node --experimental-test-coverage --test-coverage-lines=75 --test test/*.test.ts"
+  },
+  "dependencies": {
+    "express": "5.1.0",
+    "react": "19.2.0",
+    "react-dom": "19.2.0",
+    "socket.io": "4.8.1",
+    "socket.io-client": "4.8.1"
+  },
+  "devDependencies": {
+    "@types/express": "5.0.3",
+    "@types/node": "24.5.2",
+    "@types/react": "19.1.13",
+    "@types/react-dom": "19.1.9",
+    "typescript": "5.9.2",
+    "vite": "7.1.12"
+  }
+}
