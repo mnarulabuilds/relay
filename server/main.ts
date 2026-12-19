@@ -9,12 +9,20 @@ import { AppError, AuthService, ChatService } from "./services.ts";
 import type { User } from "./types.ts";
 
 const origin = process.env.PUBLIC_ORIGIN ?? "http://localhost:3000",
+  publicOrigin = (() => {
+    try {
+      return new URL(origin).origin;
+    } catch {
+      return origin;
+    }
+  })(),
   app = express(),
   server = createServer(app),
   db = new Database(),
   auth = new AuthService(db),
   chat = new ChatService(db),
-  uploads = resolve(process.env.MEDIA_PATH ?? "./data/media");
+  uploads = resolve(process.env.MEDIA_PATH ?? "./data/media"),
+  mediaQuotaBytes = Number(process.env.MEDIA_QUOTA_BYTES ?? 50 * 1024 * 1024);
 app.disable("x-powered-by");
 app.set("trust proxy", process.env.TRUST_PROXY === "1");
 app.use((_req, res, next) => {
@@ -33,7 +41,26 @@ app.use((_req, res, next) => {
 });
 app.use(express.json({ limit: "32kb" }));
 const cookieName = "relay_session",
-  secure = process.env.NODE_ENV === "production";
+  mutatingMethods = new Set(["POST", "PUT", "PATCH", "DELETE"]),
+  secure =
+    process.env.NODE_ENV === "production" && publicOrigin.startsWith("https:");
+function requestOrigin(req: express.Request): string | undefined {
+  const header = req.headers.origin;
+  if (typeof header === "string" && header && header !== "null") return header;
+  const referer = req.headers.referer;
+  if (typeof referer !== "string" || !referer) return undefined;
+  try {
+    return new URL(referer).origin;
+  } catch {
+    return undefined;
+  }
+}
+app.use((req, res, next) => {
+  if (!mutatingMethods.has(req.method) || !cookie(req)) return next();
+  if (requestOrigin(req) !== publicOrigin)
+    return res.status(403).json({ error: "Request origin is not allowed." });
+  next();
+});
 function cookie(req: express.Request): string | undefined {
   const h = req.headers.cookie ?? "";
   return h
@@ -72,36 +99,65 @@ function route(fn: (req: express.Request, res: express.Response) => unknown) {
     }
   };
 }
-const authAttempts = new Map<string, { count: number; resetAt: number }>();
-function limitAuth(
-  req: express.Request,
-  res: express.Response,
-  next: express.NextFunction,
-) {
-  const key = req.ip ?? "unknown",
-    now = Date.now(),
-    item = authAttempts.get(key);
-  if (!item || item.resetAt < now) {
-    authAttempts.set(key, { count: 1, resetAt: now + 15 * 60_000 });
-    if (authAttempts.size > 10_000)
-      for (const [ip, attempt] of authAttempts)
-        if (attempt.resetAt < now) authAttempts.delete(ip);
-    return next();
-  }
-  if (item.count >= 10)
-    return res
-      .status(429)
-      .json({ error: "Too many sign-in attempts. Try again in 15 minutes." });
-  item.count++;
-  next();
+function rateLimit(options: {
+  windowMs: number;
+  max: number;
+  message: string;
+}) {
+  const attempts = new Map<string, { count: number; resetAt: number }>();
+  return (
+    req: express.Request,
+    res: express.Response,
+    next: express.NextFunction,
+  ) => {
+    const key = req.ip ?? "unknown",
+      now = Date.now(),
+      item = attempts.get(key);
+    if (!item || item.resetAt < now) {
+      attempts.set(key, { count: 1, resetAt: now + options.windowMs });
+      if (attempts.size > 10_000)
+        for (const [ip, attempt] of attempts)
+          if (attempt.resetAt < now) attempts.delete(ip);
+      return next();
+    }
+    if (item.count >= options.max)
+      return res.status(429).json({ error: options.message });
+    item.count++;
+    next();
+  };
 }
+const limitAuth = rateLimit({
+    windowMs: 15 * 60_000,
+    max: 10,
+    message: "Too many sign-in attempts. Try again in 15 minutes.",
+  }),
+  limitUpload = rateLimit({
+    windowMs: 15 * 60_000,
+    max: 20,
+    message: "Too many uploads. Try again later.",
+  }),
+  limitSearch = rateLimit({
+    windowMs: 60_000,
+    max: 30,
+    message: "Too many searches. Try again later.",
+  }),
+  limitReports = rateLimit({
+    windowMs: 15 * 60_000,
+    max: 10,
+    message: "Too many reports. Try again later.",
+  }),
+  limitConversations = rateLimit({
+    windowMs: 15 * 60_000,
+    max: 20,
+    message: "Too many conversations created. Try again later.",
+  });
 let io: Server;
 app.get("/health", (_req, res) => res.json({ status: "ok" }));
 app.post(
   "/api/auth/register",
   limitAuth,
-  route((req, res) => {
-    const { user, token } = auth.register(
+  route(async (req, res) => {
+    const { user, token } = await auth.register(
       req.body?.username,
       req.body?.displayName,
       req.body?.password,
@@ -113,8 +169,11 @@ app.post(
 app.post(
   "/api/auth/login",
   limitAuth,
-  route((req, res) => {
-    const { user, token } = auth.login(req.body?.username, req.body?.password);
+  route(async (req, res) => {
+    const { user, token } = await auth.login(
+      req.body?.username,
+      req.body?.password,
+    );
     setCookie(res, token);
     res.json({ user });
   }),
@@ -162,13 +221,31 @@ app.patch(
 );
 app.get(
   "/api/users",
+  limitSearch,
   route((req, res) => {
-    current(req);
-    const users = db.listUsers();
-    res.json({ users });
+    const user = current(req),
+      q =
+        typeof req.query.q === "string"
+          ? req.query.q.trim().toLowerCase()
+          : "";
+    if (!/^[a-z0-9_]{2,24}$/.test(q))
+      throw new AppError(
+        400,
+        "Search by username with 2–24 letters, numbers, or underscores.",
+      );
+    res.json({ users: db.searchUsers(q, user.id) });
   }),
 );
-app.get("/api/blocks", route((req,res)=>res.json({userIds:db.listBlocked(current(req).id)})));
+app.get(
+  "/api/blocks",
+  route((req, res) => {
+    const user = current(req);
+    res.json({
+      userIds: db.listBlocked(user.id),
+      users: db.listBlockedUsers(user.id),
+    });
+  }),
+);
 app.get(
   "/api/conversations",
   route((req, res) =>
@@ -177,6 +254,7 @@ app.get(
 );
 app.post(
   "/api/conversations",
+  limitConversations,
   route((req, res) => {
     const c = chat.createConversation(current(req), req.body);
     for (const memberId of c.members)
@@ -198,6 +276,7 @@ app.get(
 );
 app.get(
   "/api/search",
+  limitSearch,
   route((req, res) => {
     const user = current(req),
       q = typeof req.query.q === "string" ? req.query.q.trim() : "";
@@ -237,6 +316,7 @@ app.delete("/api/users/:id/block", route((req,res)=>{
 }));
 app.post(
   "/api/reports",
+  limitReports,
   route((req, res) => {
     const user = current(req),
       messageId =
@@ -296,6 +376,7 @@ const rawUpload = express.raw({
 });
 app.post(
   "/api/media",
+  limitUpload,
   (req, res, next) => {
     if (!cookie(req) || !auth.authenticate(cookie(req)))
       return next(new AppError(401, "Sign in to continue."));
@@ -323,6 +404,8 @@ app.post(
         415,
         "Only valid JPEG, PNG, GIF, or WebP images are supported.",
       );
+    if (db.mediaUsage(user.id) + body.length > mediaQuotaBytes)
+      throw new AppError(413, "Media storage quota exceeded.");
     await mkdir(uploads, { recursive: true });
     const id = randomUUID(),
       path = join(uploads, id);
@@ -354,7 +437,7 @@ app.get(
 io = new Server(server, {
   transports: ["websocket"],
   maxHttpBufferSize: 16384,
-  allowRequest: (req, done) => done(null, req.headers.origin === origin),
+  allowRequest: (req, done) => done(null, req.headers.origin === publicOrigin),
 });
 io.use((socket, next) => {
   const token = socket.handshake.headers.cookie

@@ -74,12 +74,28 @@ export class Database {
       )
       .get(id) as User | undefined;
   }
-  listUsers(): User[] {
+  searchUsers(query: string, excludeUserId: string, limit = 20): User[] {
+    const escaped = query.replace(/[\\%_]/g, "\\$&");
     return this.db
       .prepare(
-        "SELECT id,username,display_name AS displayName,bio,created_at AS createdAt FROM users ORDER BY username LIMIT 200",
+        "SELECT id,username,display_name AS displayName,bio,created_at AS createdAt FROM users WHERE id<>? AND username LIKE ? ESCAPE '\\' ORDER BY username LIMIT ?",
       )
-      .all() as unknown as User[];
+      .all(excludeUserId, `${escaped}%`, limit) as unknown as User[];
+  }
+  mediaUsage(ownerId: string): number {
+    const row = this.db
+      .prepare(
+        "SELECT COALESCE(SUM(size),0) AS total FROM media WHERE owner_id=?",
+      )
+      .get(ownerId) as { total: number };
+    return Number(row.total);
+  }
+  listBlockedUsers(userId: string): User[] {
+    return this.db
+      .prepare(
+        "SELECT u.id,u.username,u.display_name AS displayName,u.bio,u.created_at AS createdAt FROM user_blocks b JOIN users u ON u.id=b.blocked_id WHERE b.blocker_id=? ORDER BY u.username",
+      )
+      .all(userId) as unknown as User[];
   }
   updateProfile(
     id: string,

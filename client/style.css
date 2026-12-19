@@ -613,6 +613,20 @@ select:focus-visible {
 .modal small {
   font-size: 9px;
 }
+.user-search-results,
+.selected-members {
+  display: grid;
+  gap: 8px;
+}
+.user-search-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+}
+.user-search-row span {
+  flex: 1;
+}
 .primary.full {
   width: 100%;
   padding: 12px;

@@ -1,11 +1,18 @@
 import {
   createHash,
   randomBytes,
-  scryptSync,
+  scrypt as scryptCallback,
   timingSafeEqual,
 } from "node:crypto";
+import { promisify } from "node:util";
 import type { Database } from "./database.ts";
 import type { Message, User } from "./types.ts";
+
+const scrypt = promisify(scryptCallback) as (
+  password: string,
+  salt: string,
+  keylen: number,
+) => Promise<Buffer>;
 
 export class AppError extends Error {
   status: number;
@@ -16,14 +23,18 @@ export class AppError extends Error {
 }
 const tokenHash = (token: string) =>
   createHash("sha256").update(token).digest("hex");
-function hashPassword(password: string): string {
+async function hashPassword(password: string): Promise<string> {
   const salt = randomBytes(16).toString("hex");
-  return `${salt}:${scryptSync(password, salt, 64).toString("hex")}`;
+  const derived = await scrypt(password, salt, 64);
+  return `${salt}:${derived.toString("hex")}`;
 }
-function verifyPassword(password: string, stored: string): boolean {
+async function verifyPassword(
+  password: string,
+  stored: string,
+): Promise<boolean> {
   const [salt, hash] = stored.split(":");
   if (!salt || !hash) return false;
-  const actual = scryptSync(password, salt, 64),
+  const actual = await scrypt(password, salt, 64),
     expected = Buffer.from(hash, "hex");
   return expected.length === actual.length && timingSafeEqual(actual, expected);
 }
@@ -33,11 +44,11 @@ export class AuthService {
   constructor(db: Database) {
     this.db = db;
   }
-  register(
+  async register(
     usernameValue: unknown,
     displayValue: unknown,
     passwordValue: unknown,
-  ): { user: User; token: string } {
+  ): Promise<{ user: User; token: string }> {
     const username =
         typeof usernameValue === "string"
           ? usernameValue.trim().toLowerCase()
@@ -60,7 +71,11 @@ export class AuthService {
       throw new AppError(409, "That username is already taken.");
     let user: User;
     try {
-      user = this.db.createUser(username, displayName, hashPassword(password));
+      user = this.db.createUser(
+        username,
+        displayName,
+        await hashPassword(password),
+      );
     } catch (error) {
       if (this.db.getUserByUsername(username))
         throw new AppError(409, "That username is already taken.");
@@ -68,17 +83,17 @@ export class AuthService {
     }
     return { user, token: this.newSession(user.id) };
   }
-  login(
+  async login(
     usernameValue: unknown,
     passwordValue: unknown,
-  ): { user: User; token: string } {
+  ): Promise<{ user: User; token: string }> {
     const username =
         typeof usernameValue === "string"
           ? usernameValue.trim().toLowerCase()
           : "",
       password = typeof passwordValue === "string" ? passwordValue : "",
       user = this.db.getUserByUsername(username);
-    if (!user || !verifyPassword(password, user.passwordHash))
+    if (!user || !(await verifyPassword(password, user.passwordHash)))
       throw new AppError(401, "Username or password is incorrect.");
     return {
       user: {

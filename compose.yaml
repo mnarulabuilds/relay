@@ -7,6 +7,10 @@ services:
     read_only: true
     cap_drop: [ALL]
     security_opt: [no-new-privileges:true]
+    environment:
+      # Local Compose serves plain HTTP. Session cookies are Secure only when
+      # NODE_ENV=production AND PUBLIC_ORIGIN starts with https.
+      PUBLIC_ORIGIN: http://localhost:3000
     volumes:
       - relay-data:/app/data
 volumes:

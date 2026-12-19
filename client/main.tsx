@@ -47,7 +47,11 @@ function App() {
     [results, setResults] = useState<Message[]>([]),
     [blockedIds, setBlockedIds] = useState<string[]>([]),
     [readReceipts, setReadReceipts] = useState<Array<{conversationId:string;userId:string;at:string}>>([]),
-    [users, setUsers] = useState<User[]>([]),
+    [blockedUsers, setBlockedUsers] = useState<User[]>([]),
+    [userQuery, setUserQuery] = useState(""),
+    [userResults, setUserResults] = useState<User[]>([]),
+    [selectedMembers, setSelectedMembers] = useState<User[]>([]),
+    [directMember, setDirectMember] = useState<User | null>(null),
     [sponsor, setSponsor] = useState<Sponsor | null>(null),
     [showCreate, setShowCreate] = useState(false),
     [profileOpen, setProfileOpen] = useState(false),
@@ -74,10 +78,9 @@ function App() {
         "/api/conversations",
       );
       setConversations(cs.conversations);
-      const us = await api<{ users: User[] }>("/api/users");
-      setUsers(us.users);
-      const blocks = await api<{userIds:string[]}>('/api/blocks');
+      const blocks = await api<{userIds:string[];users?:User[]}>('/api/blocks');
       setBlockedIds(blocks.userIds);
+      setBlockedUsers(blocks.users ?? []);
       const ad = await api<{sponsor:Sponsor|null}>('/api/sponsor');
       setSponsor(ad.sponsor);
       socket.connect();
@@ -145,8 +148,13 @@ function App() {
         setConversations((old)=>old.some((x)=>x.id===c.id)?old:[...old,c]);
         socket.emit("join",c.id);
       },
-      onBlocked = (d:{userId:string}) => setBlockedIds((old)=>old.includes(d.userId)?old:[...old,d.userId]),
-      onUnblocked = (d:{userId:string}) => setBlockedIds((old)=>old.filter((id)=>id!==d.userId)),
+      onBlocked = (d:{userId:string}) => {
+        setBlockedIds((old)=>old.includes(d.userId)?old:[...old,d.userId]);
+      },
+      onUnblocked = (d:{userId:string}) => {
+        setBlockedIds((old)=>old.filter((id)=>id!==d.userId));
+        setBlockedUsers((old)=>old.filter((u)=>u.id!==d.userId));
+      },
       onRead = (r: {conversationId:string;userId:string;at:string}) =>
         setReadReceipts((old) => [...old.filter((x) => x.conversationId !== r.conversationId || x.userId !== r.userId), r]),
       onTyping = (d: {
@@ -286,16 +294,42 @@ function App() {
       });
     } else setOlderCursor(undefined);
   }
+  async function searchUsers(query: string) {
+    setUserQuery(query);
+    const q = query.trim().toLowerCase();
+    if (q.length < 2) {
+      setUserResults([]);
+      return;
+    }
+    try {
+      const d = await api<{ users: User[] }>(
+        `/api/users?q=${encodeURIComponent(q)}`,
+      );
+      setUserResults(d.users);
+    } catch (e) {
+      setNotice((e as Error).message);
+    }
+  }
+  function closeCreate() {
+    setShowCreate(false);
+    setUserQuery("");
+    setUserResults([]);
+    setSelectedMembers([]);
+    setDirectMember(null);
+  }
   async function createConversation(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
     const fd = new FormData(e.currentTarget);
-    const ids = fd.getAll("members").map(String);
     try {
       const d = await api<{ conversation: Conversation }>(
         "/api/conversations",
         {
           method: "POST",
-          body: JSON.stringify({ name: fd.get("name"), memberIds: ids, kind:"group" }),
+          body: JSON.stringify({
+            name: fd.get("name"),
+            memberIds: selectedMembers.map((u) => u.id),
+            kind: "group",
+          }),
         },
       );
       const cs = await api<{ conversations: Conversation[] }>(
@@ -303,18 +337,18 @@ function App() {
       );
       setConversations(cs.conversations);
       select(d.conversation);
-      setShowCreate(false);
+      closeCreate();
     } catch (e) {
       setNotice((e as Error).message);
     }
   }
   async function startDirect(e:React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    const contactId=String(new FormData(e.currentTarget).get("directMember")??"");
+    if (!directMember) return;
     try {
-      const d=await api<{conversation:Conversation}>("/api/conversations",{method:"POST",body:JSON.stringify({kind:"direct",memberIds:[contactId]})});
+      const d=await api<{conversation:Conversation}>("/api/conversations",{method:"POST",body:JSON.stringify({kind:"direct",memberIds:[directMember.id]})});
       setConversations((old)=>old.some((c)=>c.id===d.conversation.id)?old:[...old,d.conversation]);
-      select(d.conversation);setShowCreate(false);
+      select(d.conversation);closeCreate();
     } catch(e) { setNotice((e as Error).message); }
   }
   async function saveProfile(e: React.FormEvent) {
@@ -418,7 +452,13 @@ function App() {
           <button
             className="icon-btn"
             aria-label="New conversation"
-            onClick={() => setShowCreate(true)}
+            onClick={() => {
+              setShowCreate(true);
+              setUserQuery("");
+              setUserResults([]);
+              setSelectedMembers([]);
+              setDirectMember(null);
+            }}
           >
             ＋
           </button>
@@ -609,7 +649,7 @@ function App() {
                     >
                       Report
                     </button>
-                    {m.senderId !== user.id && !blockedIds.includes(m.senderId) && <button className="reaction" onClick={()=>void api(`/api/users/${m.senderId}/block`,{method:"POST"}).then(()=>setNotice(`You blocked @${m.username}. Their messages are hidden for you.`)).catch((e)=>setNotice((e as Error).message))}>Block</button>}
+                    {m.senderId !== user.id && !blockedIds.includes(m.senderId) && <button className="reaction" onClick={()=>void api(`/api/users/${m.senderId}/block`,{method:"POST"}).then(()=>{setBlockedUsers((old)=>old.some((u)=>u.id===m.senderId)?old:[...old,{id:m.senderId,username:m.username,displayName:m.displayName,bio:"",createdAt:m.createdAt}]);setNotice(`You blocked @${m.username}. Their messages are hidden for you.`);}).catch((e)=>setNotice((e as Error).message))}>Block</button>}
                   </div>
                   {m.senderId === user.id && readReceipts.some((r) => r.conversationId === m.conversationId && r.userId !== user.id && r.at >= m.createdAt) && <small className="read-state">Seen</small>}
                 </div>
@@ -691,19 +731,64 @@ function App() {
         </div>
       </section>
       {showCreate && (
-        <div className="modal-backdrop" onClick={() => setShowCreate(false)}>
+        <div className="modal-backdrop" onClick={closeCreate}>
           <section className="modal" onClick={(e) => e.stopPropagation()}>
             <button
               className="modal-close"
-              onClick={() => setShowCreate(false)}
+              onClick={closeCreate}
             >
               ×
             </button>
             <p className="eyebrow">BRING PEOPLE TOGETHER</p>
             <h2>New conversation</h2>
+            <label>
+              Find people by username
+              <input
+                value={userQuery}
+                onChange={(e) => void searchUsers(e.target.value)}
+                placeholder="e.g. alex"
+                autoComplete="off"
+                maxLength={24}
+              />
+            </label>
+            {userResults.length > 0 && (
+              <div className="user-search-results">
+                {userResults.map((u) => (
+                  <div className="user-search-row" key={u.id}>
+                    <span>
+                      {u.displayName} (@{u.username})
+                    </span>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() => setDirectMember(u)}
+                    >
+                      Direct
+                    </button>
+                    <button
+                      type="button"
+                      className="text-button"
+                      onClick={() =>
+                        setSelectedMembers((old) =>
+                          old.some((x) => x.id === u.id) ? old : [...old, u],
+                        )
+                      }
+                    >
+                      Add
+                    </button>
+                  </div>
+                ))}
+              </div>
+            )}
             <form onSubmit={startDirect} className="direct-form">
-              <label>Start a private chat<select name="directMember" required defaultValue=""><option value="" disabled>Choose a person…</option>{users.filter((u)=>u.id!==user.id).map((u)=><option key={u.id} value={u.id}>{u.displayName} (@{u.username})</option>)}</select></label>
-              <button className="secondary full">Start direct chat</button>
+              <p className="muted">
+                {directMember
+                  ? `Direct chat with ${directMember.displayName} (@${directMember.username})`
+                  : "Search a username, then choose Direct."}
+              </p>
+              <button className="secondary full" disabled={!directMember}>
+                Start direct chat
+              </button>
             </form>
             <div className="modal-divider">OR CREATE A GROUP</div>
             <form onSubmit={createConversation}>
@@ -716,21 +801,27 @@ function App() {
                   placeholder="e.g. Weekend plans"
                 />
               </label>
-              <label>
-                Invite people
-                <select name="members" multiple size={5}>
-                  {users
-                    .filter((u) => u.id !== user.id)
-                    .map((u) => (
-                      <option key={u.id} value={u.id}>
-                        {u.displayName} (@{u.username})
-                      </option>
-                    ))}
-                </select>
-                <small className="muted">
-                  Hold ⌘ or Ctrl to select several people.
-                </small>
-              </label>
+              {selectedMembers.length > 0 && (
+                <div className="selected-members">
+                  {selectedMembers.map((u) => (
+                    <button
+                      type="button"
+                      className="text-button"
+                      key={u.id}
+                      onClick={() =>
+                        setSelectedMembers((old) =>
+                          old.filter((x) => x.id !== u.id),
+                        )
+                      }
+                    >
+                      @{u.username} ×
+                    </button>
+                  ))}
+                </div>
+              )}
+              <small className="muted">
+                Search a username and choose Add to invite people.
+              </small>
               <button className="primary full">Create conversation</button>
             </form>
           </section>
@@ -788,7 +879,7 @@ function App() {
                 Explore plans
               </button>
             </div>
-            {blockedIds.length > 0 && <div className="blocked-list"><b>Blocked accounts</b>{blockedIds.map((id)=>{const blocked=users.find((u)=>u.id===id);return <div className="blocked-row" key={id}><span>{blocked?.displayName??"Relay member"}</span><button className="text-button" onClick={()=>void api(`/api/users/${id}/block`,{method:"DELETE"})}>Unblock</button></div>;})}</div>}
+            {blockedIds.length > 0 && <div className="blocked-list"><b>Blocked accounts</b>{blockedIds.map((id)=>{const blocked=blockedUsers.find((u)=>u.id===id);return <div className="blocked-row" key={id}><span>{blocked?.displayName??"Relay member"}</span><button className="text-button" onClick={()=>void api(`/api/users/${id}/block`,{method:"DELETE"})}>Unblock</button></div>;})}</div>}
             <button
               className="text-button logout"
               onClick={() => void logout()}

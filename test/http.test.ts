@@ -17,10 +17,15 @@ test("HTTP accounts, access controls, media and live conversation flow", async (
   const address = server.address();
   assert.ok(address && typeof address !== "string");
   const base = `http://127.0.0.1:${address.port}`;
-  const request = (path: string, cookie?: string, init: RequestInit = {}) =>
+  const request = (
+    path: string,
+    cookie?: string,
+    init: RequestInit = {},
+  ) =>
     fetch(base + path, {
       ...init,
       headers: {
+        origin: process.env.PUBLIC_ORIGIN!,
         ...(init.body && !(init.body instanceof Uint8Array)
           ? { "content-type": "application/json" }
           : {}),
@@ -48,11 +53,57 @@ test("HTTP accounts, access controls, media and live conversation flow", async (
     const alice = await register("httpalice"), bob = await register("httpbob");
     assert.equal((await request("/api/me", alice.cookie)).status, 200);
     assert.equal((await request("/api/sponsor", alice.cookie)).status, 200);
-    assert.equal((await request("/api/users", alice.cookie)).status, 200);
+    assert.equal((await request("/api/users", alice.cookie)).status, 400);
+    const found = await request("/api/users?q=httpbob", alice.cookie);
+    assert.equal(found.status, 200);
+    assert.deepEqual(
+      ((await found.json()) as { users: { username: string }[] }).users.map(
+        (u) => u.username,
+      ),
+      ["httpbob"],
+    );
+    assert.equal((await request("/api/users?q=h", alice.cookie)).status, 400);
     assert.equal((await request("/api/blocks", alice.cookie)).status, 200);
     assert.equal((await request("/api/conversations", alice.cookie)).status, 200);
     assert.equal((await request("/api/me")).status, 401);
     assert.equal((await request("/api/conversations", bob.cookie)).status, 200);
+    assert.equal(
+      (
+        await request("/api/conversations", alice.cookie, {
+          method: "POST",
+          headers: { origin: "https://evil.example" },
+          body: JSON.stringify({ name: "Nope", memberIds: [] }),
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(base + "/api/conversations", {
+          method: "POST",
+          headers: {
+            cookie: alice.cookie,
+            "content-type": "application/json",
+          },
+          body: JSON.stringify({ name: "Nope", memberIds: [] }),
+        })
+      ).status,
+      403,
+    );
+    assert.equal(
+      (
+        await fetch(base + "/api/me", {
+          method: "PATCH",
+          headers: {
+            cookie: alice.cookie,
+            "content-type": "application/json",
+            referer: `${process.env.PUBLIC_ORIGIN}/settings`,
+          },
+          body: JSON.stringify({ displayName: "Alice Referer", bio: "" }),
+        })
+      ).status,
+      200,
+    );
 
     const updated = await request("/api/me", alice.cookie, {
       method: "PATCH",
