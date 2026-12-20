@@ -1,3 +1,4 @@
+import { parseMediaQuota } from "./config.ts";
 import express from "express";
 import { createServer } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -22,7 +23,7 @@ const origin = process.env.PUBLIC_ORIGIN ?? "http://localhost:3000",
   auth = new AuthService(db),
   chat = new ChatService(db),
   uploads = resolve(process.env.MEDIA_PATH ?? "./data/media"),
-  mediaQuotaBytes = Number(process.env.MEDIA_QUOTA_BYTES ?? 50 * 1024 * 1024);
+  mediaQuotaBytes = parseMediaQuota(process.env.MEDIA_QUOTA_BYTES);
 app.disable("x-powered-by");
 app.set("trust proxy", process.env.TRUST_PROXY === "1");
 app.use((_req, res, next) => {
